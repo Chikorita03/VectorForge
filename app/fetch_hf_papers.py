@@ -120,6 +120,11 @@ def open_arxiv_shard(shard: int) -> Iterable[dict[str, Any]]:
     )
 
 
+def log_progress(source: str, collected: int, scanned: int) -> None:
+    if collected % 1000 == 0:
+        print(f"  {source}: collected {collected:,} (scanned {scanned:,} rows)", flush=True)
+
+
 def fetch_arxiv(per_field: int, max_rows: int, chunk: int = 2000) -> list[dict[str, Any]]:
     """Read the shards in rotation so that all publication years are reached.
 
@@ -176,7 +181,9 @@ def fetch_arxiv(per_field: int, max_rows: int, chunk: int = 2000) -> list[dict[s
                         "pdf_url": f"https://arxiv.org/pdf/{row['id']}",
                     }
                 )
-            print(f"  arXiv: scanned {scanned:,} rows, kept {len(records):,}", flush=True)
+                log_progress("arXiv", len(records), scanned)
+            if scanned % 20_000 < chunk:
+                print(f"  arXiv: scanned {scanned:,} rows, kept {len(records):,}", flush=True)
             if full():
                 break
     return records
@@ -214,7 +221,7 @@ def fetch_wikipedia(per_field: int, max_rows: int) -> list[dict[str, Any]]:
                 sys.exit(f"{WIKI_REPO} is missing columns {sorted(missing)}; got {list(item)}")
         if scanned > max_rows:
             break
-        if scanned % 5000 == 0:
+        if scanned % 20_000 == 0:
             print(f"  Wikipedia: scanned {scanned:,} rows, kept {len(records):,}", flush=True)
         title, text = clean(item["title"]), item["text"].strip()
         if len(text) < 300 or title.startswith("List of") or "may refer to" in text[:200]:
@@ -237,6 +244,7 @@ def fetch_wikipedia(per_field: int, max_rows: int) -> list[dict[str, Any]]:
                 "pdf_url": "",
             }
         )
+        log_progress("Wikipedia", len(records), scanned)
         if all(counts[f] >= per_field for f in WIKI_FIELD_KEYWORDS):
             break
     return records
@@ -244,10 +252,10 @@ def fetch_wikipedia(per_field: int, max_rows: int) -> list[dict[str, Any]]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--per-arxiv", type=int, default=150)
-    parser.add_argument("--per-wiki", type=int, default=150)
+    parser.add_argument("--per-arxiv", type=int, default=1000)
+    parser.add_argument("--per-wiki", type=int, default=1000)
     parser.add_argument("--max-arxiv-rows", type=int, default=2_300_000)
-    parser.add_argument("--max-wiki-rows", type=int, default=600_000)
+    parser.add_argument("--max-wiki-rows", type=int, default=3_000_000)
     parser.add_argument("--output", type=Path, default=ROOT / "data" / "papers.json")
     args = parser.parse_args()
 

@@ -16,7 +16,15 @@ sys.path.insert(0, str(ROOT))  # `streamlit run` only adds app/ to the path
 import numpy as np  # noqa: E402
 import streamlit as st  # noqa: E402
 
-from app.build_app_index import INDEX_DIR, INDEX_SPECS, MODEL_NAME, PAPERS  # noqa: E402
+from app.bm25 import BM25Index, reciprocal_rank_fusion  # noqa: E402
+from app.build_app_index import (  # noqa: E402
+    INDEX_DIR,
+    INDEX_SPECS,
+    META,
+    MODEL_NAME,
+    PAPERS,
+    corpus_fingerprint,
+)
 from app.fetch_hf_papers import FIELDS  # noqa: E402
 from vectorforge.engine import VectorForgeEngine  # noqa: E402
 
@@ -26,6 +34,9 @@ MODES = {
     "Flat (Exact Baseline)": "flat",
     "Compare HNSW vs Flat": "compare",
 }
+RERANKER_NAME = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
+POOL_SIZE = 50
 EXAMPLES = [
     "black hole entropy and Hawking radiation",
     "Shakespearean tragedy and Renaissance literature",
@@ -69,6 +80,35 @@ def load_engines() -> dict[str, VectorForgeEngine]:
     return {kind: VectorForgeEngine.load(INDEX_DIR / f"papers_{kind}") for kind in INDEX_SPECS}
 
 
+@st.cache_resource(show_spinner="Loading reranker...")
+def load_reranker() -> Any:
+    from sentence_transformers import CrossEncoder
+
+    return CrossEncoder(RERANKER_NAME, max_length=512)
+
+
+@st.cache_resource(show_spinner="Building BM25 index...")
+def load_bm25() -> BM25Index:
+    return BM25Index.build(list(load_papers().values()))
+
+
+@st.cache_resource(show_spinner=False)
+def index_matches_corpus() -> bool:
+    return META.exists() and json.loads(META.read_text()) == corpus_fingerprint()
+
+
+def rerank(
+    query: str, candidates: list[tuple[str, float]], papers: dict[str, dict[str, Any]]
+) -> list[tuple[str, float]]:
+    """Re-score candidates with the cross-encoder, best first."""
+    if not candidates:
+        return []
+    pairs = [(query, f"{papers[i]['title']}. {papers[i]['abstract']}") for i, _ in candidates]
+    scores = load_reranker().predict(pairs, show_progress_bar=False)
+    ranked = [(doc_id, float(s)) for (doc_id, _), s in zip(candidates, scores)]
+    return sorted(ranked, key=lambda hit: -hit[1])
+
+
 def truncate(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[:limit].rsplit(" ", 1)[0] + "…"
 
@@ -78,7 +118,7 @@ def esc(text: str) -> str:
     return html.escape(text).replace("$", "&#36;")
 
 
-def card(paper: dict[str, Any], score: float) -> str:
+def card(paper: dict[str, Any], score: str) -> str:
     url = paper["url"] if paper["url"].startswith("https://") else "#"
     if paper["pdf_url"].startswith("https://"):
         extra = f'<a href="{esc(paper["pdf_url"])}" target="_blank">[PDF]</a>'
@@ -88,7 +128,7 @@ def card(paper: dict[str, Any], score: float) -> str:
     return (
         f'<div class="card"><div class="card-head">'
         f'<a class="card-title" href="{esc(url)}" target="_blank">{esc(paper["title"])}</a>'
-        f'<span class="pill score">{score:.3f}</span></div>'
+        f'<span class="pill score">{score}</span></div>'
         f'<div class="meta"><span class="pill f{badge}">{esc(paper["field"])}</span>'
         f'<span>{paper["year"]}</span><span>{esc(truncate(paper["authors"], 90))}</span>'
         f"{extra}</div>"
@@ -126,7 +166,7 @@ def main() -> None:
         st.code("python -m app.fetch_hf_papers\npython -m app.build_app_index")
         st.stop()
     papers, engines = load_papers(), load_engines()
-    if any(len(e) != len(papers) for e in engines.values()):
+    if not index_matches_corpus() or any(len(e) != len(papers) for e in engines.values()):
         st.error("Indexes do not match data/papers.json. Run python -m app.build_app_index.")
         st.stop()
 
@@ -141,6 +181,20 @@ def main() -> None:
         ef_search = None
         if mode in ("hnsw", "compare"):
             ef_search = st.slider("ef_search", 16, 256, 64, step=16)
+        st.divider()
+        hybrid = st.toggle("Enable Hybrid Search (VectorForge + BM25 via RRF)", value=True)
+        reranking = st.toggle("Enable Cross-Encoder Reranking", value=True)
+        threshold = st.slider(
+            "Minimum Relevance Threshold",
+            0.0,
+            0.9,
+            0.30,
+            0.05,
+            disabled=hybrid or reranking,
+            help="Cosine similarity cut-off. Used only when hybrid and reranking are both off.",
+        )
+        if hybrid or reranking:
+            st.caption("Threshold bypassed: RRF and reranker scores are not cosine values.")
         stats = engines["hnsw" if mode == "compare" else mode].stats()
         st.divider()
         st.markdown("**Index stats**")
@@ -161,34 +215,62 @@ def main() -> None:
 
     filtered = source != "All" or bool(fields) or year_range != (low, high)
     filter_fn = matches if filtered else None
-    vector = load_model().encode(query, normalize_embeddings=True).astype(np.float32)
+    vector = load_model().encode(QUERY_PREFIX + query, normalize_embeddings=True)
+    vector = vector.astype(np.float32)
     active = "hnsw" if mode == "compare" else mode
     params = {"ef_search": ef_search} if active == "hnsw" else {}
-    results, latency = timed_search(engines[active], vector, k, filter_fn, **params)
 
-    kpis = [
-        ("Latency", f"{latency:.2f} ms"),
-        ("Results found", str(len(results))),
-        ("Active index", active.upper()),
-    ]
+    # Stage 1: retrieval.
+    vector_hits, latency = timed_search(engines[active], vector, POOL_SIZE, filter_fn, **params)
+    candidates, score_name = vector_hits, "cos"
+    if hybrid:
+        bm25 = load_bm25()
+        allowed = (lambda doc_id: matches(papers[doc_id])) if filtered else None
+        start = time.perf_counter()
+        keyword_hits = bm25.search(query, POOL_SIZE, allowed)
+        candidates = reciprocal_rank_fusion(vector_hits, keyword_hits, top_k=POOL_SIZE)
+        bm25_latency = (time.perf_counter() - start) * 1000
+        score_name = "rrf"
+
+    # Stage 2: reranking.
+    if reranking:
+        load_reranker()  # keep the one-off model load out of the timing
+        start = time.perf_counter()
+        candidates = rerank(query, candidates, papers)
+        rerank_latency = (time.perf_counter() - start) * 1000
+        score_name = "rerank"
+    elif not hybrid:
+        candidates = [hit for hit in candidates if hit[1] >= threshold]
+    results = candidates[:k]
+
+    kpis = [("VectorForge", f"{latency:.2f} ms")]
+    if hybrid:
+        kpis.append(("BM25 + RRF", f"{bm25_latency:.1f} ms"))
+    if reranking:
+        kpis.append(("Rerank", f"{rerank_latency:.0f} ms"))
+    kpis += [("Results found", str(len(results))), ("Active index", active.upper())]
     if mode == "compare":
-        exact, exact_latency = timed_search(engines["flat"], vector, k, filter_fn)
-        overlap = len({i for i, _ in results} & {i for i, _ in exact})
+        exact, exact_latency = timed_search(engines["flat"], vector, POOL_SIZE, filter_fn)
+        # Recall of the raw vector search, before fusion and reranking.
+        truth = {i for i, _ in exact[:k]}
+        overlap = len(truth & {i for i, _ in vector_hits[:k]})
         kpis.append(("Speedup vs Flat", f"{exact_latency / latency:.2f}×"))
-        kpis.append((f"Recall@{k}", f"{overlap / len(exact):.0%}" if exact else "n/a"))
-    for column, (label, value) in zip(st.columns(len(kpis)), kpis):
-        column.metric(label, value)
+        kpis.append((f"Vector Recall@{k}", f"{overlap / len(truth):.0%}" if truth else "n/a"))
+    for row_start in range(0, len(kpis), 4):
+        for column, (label, value) in zip(st.columns(4), kpis[row_start : row_start + 4]):
+            column.metric(label, value)
     if mode == "compare":
         st.caption(
-            f"Flat took {exact_latency:.2f} ms. A speedup below 1× means HNSW was slower, "
-            "which is expected for a corpus this small in pure Python."
+            f"Vector search only, top {POOL_SIZE}: HNSW {latency:.2f} ms, "
+            f"Flat {exact_latency:.2f} ms. A speedup below 1× means HNSW was slower."
         )
 
     if not results:
-        st.info("No results match these filters.")
+        st.info("No results match these filters or the relevance threshold.")
         return
     for vec_id, score in results:
-        st.markdown(card(papers[vec_id], score), unsafe_allow_html=True)
+        label = f"{score_name} {score:.4f}" if score_name == "rrf" else f"{score_name} {score:.3f}"
+        st.markdown(card(papers[vec_id], label), unsafe_allow_html=True)
 
 
 main()
