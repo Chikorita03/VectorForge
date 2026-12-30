@@ -13,6 +13,38 @@ import numpy as np
 from vectorforge.indexes.base import FilterFn, SearchResult
 from vectorforge.indexes.tombstone import TombstoneIndex
 
+try:
+    from numba import njit
+except ImportError:
+    njit = None
+
+NUMBA_AVAILABLE = njit is not None
+_METRIC_CODES = {"cosine": 0, "euclidean": 1, "dot": 2}
+
+if NUMBA_AVAILABLE:
+
+    @njit(nogil=True, fastmath=True)
+    def _batch_dist_numba(vectors, norms, rows, q, q_norm, metric):
+        out = np.empty(rows.shape[0], dtype=np.float32)
+        dim = q.shape[0]
+        for i in range(rows.shape[0]):
+            row = rows[i]
+            total = np.float32(0.0)
+            if metric == 1:
+                for j in range(dim):
+                    diff = vectors[row, j] - q[j]
+                    total += diff * diff
+                out[i] = total
+                continue
+            for j in range(dim):
+                total += vectors[row, j] * q[j]
+            if metric == 0:
+                denom = norms[row] * q_norm
+                out[i] = -total / denom if denom > 0 else 0.0
+            else:
+                out[i] = -total
+        return out
+
 
 class HNSWIndex(TombstoneIndex):
     """Layered proximity graph. Internally, a smaller distance is always better."""
@@ -28,6 +60,7 @@ class HNSWIndex(TombstoneIndex):
         seed: int = 42,
         heuristic: bool = True,
         initial_capacity: int = 1024,
+        use_numba: bool = True,
     ) -> None:
         super().__init__(dim, metric, initial_capacity)
         M0 = 2 * M if M0 is None else M0
@@ -43,8 +76,26 @@ class HNSWIndex(TombstoneIndex):
         self.max_level = -1
         self._links: list[list[list[int]]] = []
         self._rng = np.random.default_rng(seed)
+        self.use_numba = use_numba and NUMBA_AVAILABLE
+        if self.use_numba:
+            # Compile now so the first insert or query does not pay for it.
+            self._numba_distances(np.zeros(dim, dtype=np.float32), [0])
+
+    def _numba_distances(self, q: np.ndarray, rows: list[int]) -> np.ndarray:
+        # A writable copy keeps one compiled signature for stored rows and queries.
+        q = np.array(q, dtype=np.float32)
+        return _batch_dist_numba(
+            self.store._vectors,
+            self.store._norms,
+            np.array(rows, dtype=np.intp),
+            q,
+            np.float32(np.sqrt(q @ q)),
+            _METRIC_CODES[self.metric],
+        )
 
     def _distances(self, q: np.ndarray, rows: list[int]) -> np.ndarray:
+        if self.use_numba:
+            return self._numba_distances(q, rows)
         x = self.store.get_active_vectors()[rows]
         if self.metric == "euclidean":
             diff = x - q
@@ -214,12 +265,12 @@ class HNSWIndex(TombstoneIndex):
         self._save(path, "hnsw", params, arrays)
 
     @classmethod
-    def load(cls, path: str | os.PathLike[str]) -> HNSWIndex:
+    def load(cls, path: str | os.PathLike[str], use_numba: bool = True) -> HNSWIndex:
         store, metric, params, arrays = cls._read(path, "hnsw")
         entry_point = params.pop("entry_point")
         max_level = params.pop("max_level")
         rng_state = params.pop("rng_state")
-        index = cls(store.dim, metric, **params)
+        index = cls(store.dim, metric, use_numba=use_numba, **params)
         index._restore(store, arrays["deleted"])
         index.entry_point, index.max_level = entry_point, max_level
         index._rng.bit_generator.state = rng_state

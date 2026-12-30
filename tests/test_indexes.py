@@ -6,9 +6,12 @@ import numpy as np
 import pytest
 
 from vectorforge import metrics
+from vectorforge.engine import VectorForgeEngine
+from vectorforge.indexes import flat as flat_module
 from vectorforge.indexes.flat import FlatIndex
-from vectorforge.indexes.hnsw import HNSWIndex
+from vectorforge.indexes.hnsw import NUMBA_AVAILABLE, HNSWIndex
 from vectorforge.indexes.ivf import IVFIndex
+from vectorforge.indexes.sq8 import SQ8Index
 
 N, DIM, K = 2000, 128, 10
 CLASSES = [FlatIndex, IVFIndex, HNSWIndex]
@@ -236,3 +239,79 @@ def test_loading_wrong_type_fails(tmp_path) -> None:
     _make(HNSWIndex).save(tmp_path / "h")
     with pytest.raises(ValueError):
         IVFIndex.load(tmp_path / "h")
+
+
+@pytest.mark.parametrize("metric", metrics.VALID_METRICS)
+def test_sq8_recall_and_round_trip(metric: str, dataset, tmp_path) -> None:
+    data, queries = dataset
+    index = SQ8Index(DIM, metric)
+    index.add_batch(list(range(N)), data)
+    truth = FlatIndex(DIM, metric)
+    truth.add_batch(list(range(N)), data)
+    assert len(index) == N
+    assert _recall(index, truth, queries) >= 0.90
+
+    index.save(tmp_path / "sq8")
+    loaded = SQ8Index.load(tmp_path / "sq8")
+    assert len(loaded) == N
+    for q in queries[:10]:
+        assert loaded.search(q, K) == index.search(q, K)
+
+
+def test_sq8_memory_and_training_rules(dataset) -> None:
+    data = dataset[0]
+    index = SQ8Index(DIM)
+    with pytest.raises(ValueError, match="min_train"):
+        index.add("one", data[0])
+    assert len(index) == 0
+    index.add_batch(list(range(N)), data)
+    assert index.store.codes.dtype == np.uint8
+    assert data.nbytes == 4 * index.store.codes.nbytes
+    index.add("outlier", data[0] * 100)
+    assert len(index) == N + 1
+
+
+@pytest.mark.parametrize("metric", metrics.VALID_METRICS)
+@pytest.mark.parametrize("offset", [0.0, 1000.0])
+def test_flat_search_batch_matches_search(metric: str, offset: float, dataset, monkeypatch) -> None:
+    monkeypatch.setattr(flat_module, "_BATCH_CELLS", 3 * 500)
+    data, queries = dataset[0][:500] + offset, dataset[1][:10] + offset
+    index = FlatIndex(DIM, metric)
+    index.add_batch(list(range(500)), data)
+    for q, hits in zip(queries, index.search_batch(queries, K)):
+        single = index.search(q, K)
+        if offset and metric != "euclidean":
+            # Far from the origin, scores nearly tie and rounding can reorder them.
+            np.testing.assert_allclose([s for _, s in hits], [s for _, s in single], rtol=1e-6)
+        else:
+            assert _ids(hits) == _ids(single)
+            np.testing.assert_allclose(
+                [s for _, s in hits], [s for _, s in single], rtol=1e-4, atol=1e-6
+            )
+    assert index.search_batch(queries, 0) == [[]] * 10
+
+
+@pytest.mark.parametrize("index_type", ["flat", "sq8"])
+def test_engine_batch_respects_deletes(index_type: str, dataset) -> None:
+    data = dataset[0][:300]
+    engine = VectorForgeEngine(DIM, index_type)
+    engine.add_batch(list(range(300)), data)
+    engine.delete(0)
+    batch = engine.search_batch(data[:5], K)
+    assert [_ids(r) for r in batch] == [_ids(engine.search(q, K)) for q in data[:5]]
+    assert 0 not in _ids(batch[0])
+    assert len(batch[0]) == K
+
+
+@pytest.mark.skipif(not NUMBA_AVAILABLE, reason="numba is not installed")
+@pytest.mark.parametrize("metric", metrics.VALID_METRICS)
+def test_numba_kernel_matches_numpy(metric: str, dataset) -> None:
+    data, queries = dataset
+    fast = HNSWIndex(DIM, metric, use_numba=True)
+    slow = HNSWIndex(DIM, metric, use_numba=False)
+    for index in (fast, slow):
+        index.add_batch(list(range(100)), data[:100])
+    rows = list(range(100))
+    np.testing.assert_allclose(
+        fast._distances(queries[0], rows), slow._distances(queries[0], rows), rtol=1e-4, atol=1e-5
+    )

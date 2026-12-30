@@ -60,8 +60,18 @@ class IVFIndex(TombstoneIndex):
             raise ValueError("nlist, nprobe and max_iter must be at least 1.")
         self.nlist, self.nprobe, self.max_iter, self.seed = nlist, nprobe, max_iter, seed
         self.centroids: np.ndarray | None = None
-        self.lists: list[list[int]] = [[] for _ in range(nlist)]
+        self.lists: list[np.ndarray] = self._empty_lists()
         self.inertia_history: list[float] = []
+
+    def _empty_lists(self) -> list[np.ndarray]:
+        return [np.empty(0, dtype=np.intp) for _ in range(self.nlist)]
+
+    def _append_to_lists(self, labels: np.ndarray, start: int) -> None:
+        """Append rows ``start, start+1, ...`` to the lists named by ``labels``."""
+        order = np.argsort(labels, kind="stable")
+        clusters, firsts = np.unique(labels[order], return_index=True)
+        for cluster, rows in zip(clusters.tolist(), np.split(order + start, firsts[1:])):
+            self.lists[cluster] = np.concatenate((self.lists[cluster], rows))
 
     @property
     def is_trained(self) -> bool:
@@ -127,7 +137,7 @@ class IVFIndex(TombstoneIndex):
         if not np.isfinite(x).all():
             raise ValueError("vectors must be finite.")
         self.centroids = self._fit_kmeans(x)
-        self.lists = [[] for _ in range(self.nlist)]
+        self.lists = self._empty_lists()
         if len(self.store):
             self._assign_rows(0, len(self.store))
 
@@ -152,8 +162,7 @@ class IVFIndex(TombstoneIndex):
         if self.metric == "cosine":
             x = _unit_rows(x)
         labels, _ = _assign(x, self.centroids)
-        for row, label in enumerate(labels.tolist(), start):
-            self.lists[label].append(row)
+        self._append_to_lists(labels, start)
 
     def search(
         self,
@@ -171,8 +180,9 @@ class IVFIndex(TombstoneIndex):
             return []
 
         probes, _ = metrics.top_k(q, self.centroids, nprobe, self.metric)
-        rows = np.array([r for c in probes.tolist() for r in self.lists[c]], dtype=np.intp)
-        rows = rows[~self._deleted[rows]]
+        rows = np.concatenate([self.lists[c] for c in probes.tolist()])
+        if self._num_deleted:
+            rows = rows[~self._deleted[rows]]
         if filter_fn is not None:
             rows = np.array(
                 [r for r in rows.tolist() if self._accepts(r, filter_fn)], dtype=np.intp
@@ -195,6 +205,5 @@ class IVFIndex(TombstoneIndex):
         index = cls(store.dim, metric, **params)
         index._restore(store, arrays["deleted"])
         index.centroids = arrays.get("centroids")
-        for row, cluster in enumerate(arrays["assignments"].tolist()):
-            index.lists[cluster].append(row)
+        index._append_to_lists(arrays["assignments"], 0)
         return index

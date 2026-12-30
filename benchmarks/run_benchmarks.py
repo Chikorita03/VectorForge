@@ -61,11 +61,19 @@ def deep_size(obj: Any, seen: set[int] | None = None) -> int:
 
 
 def rss_mb() -> float:
-    """Current resident memory in MB (Linux only, otherwise NaN)."""
+    """Resident memory in MB, or NaN if unavailable.
+
+    Linux reports current usage. macOS only offers the peak, so a delta there is
+    0 when a build fits under an earlier high-water mark.
+    """
     try:
+        if sys.platform == "darwin":
+            import resource
+
+            return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20
         pages = int(Path("/proc/self/statm").read_text().split()[1])
         return pages * os.sysconf("SC_PAGE_SIZE") / 2**20
-    except (OSError, ValueError, AttributeError):
+    except (ImportError, OSError, ValueError, AttributeError):
         return math.nan
 
 

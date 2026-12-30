@@ -15,6 +15,7 @@ _engine: VectorForgeEngine | None = None
 
 ALLOWED_PARAMS = {
     "flat": set(),
+    "sq8": {"min_train"},
     "ivf": {"nlist", "nprobe", "max_iter", "seed"},
     "hnsw": {"M", "M0", "ef_construction", "ef_search", "seed"},
 }
@@ -23,7 +24,7 @@ Scalar = StrictStr | StrictInt | float | bool | None
 
 class CreateRequest(BaseModel):
     dim: int = Field(ge=1, le=4096)
-    index_type: Literal["flat", "ivf", "hnsw"] = "hnsw"
+    index_type: Literal["flat", "ivf", "hnsw", "sq8"] = "hnsw"
     metric: Literal["cosine", "euclidean", "dot"] = "cosine"
     params: dict[str, int] = Field(default_factory=dict)
     overwrite: bool = False

@@ -16,10 +16,23 @@ from vectorforge.indexes.base import FilterFn, SearchResult
 from vectorforge.indexes.flat import FlatIndex
 from vectorforge.indexes.hnsw import HNSWIndex
 from vectorforge.indexes.ivf import IVFIndex
+from vectorforge.indexes.sq8 import SQ8Index
 from vectorforge.storage import Metadata, VectorId
 
-INDEX_TYPES: dict[str, type] = {"flat": FlatIndex, "ivf": IVFIndex, "hnsw": HNSWIndex}
-SEARCH_PARAMS: dict[str, set[str]] = {"flat": set(), "ivf": {"nprobe"}, "hnsw": {"ef_search"}}
+INDEX_TYPES: dict[str, type] = {
+    "flat": FlatIndex,
+    "ivf": IVFIndex,
+    "hnsw": HNSWIndex,
+    "sq8": SQ8Index,
+}
+SEARCH_PARAMS: dict[str, set[str]] = {
+    "flat": set(),
+    "ivf": {"nprobe"},
+    "hnsw": {"ef_search"},
+    "sq8": set(),
+}
+# Index types without their own delete(); the engine tracks deletions for them.
+_ENGINE_DELETES = {"flat", "sq8"}
 
 
 def _base_path(path: str | os.PathLike[str]) -> str:
@@ -40,7 +53,7 @@ class VectorForgeEngine:
             raise ValueError(f"index_type must be one of {sorted(INDEX_TYPES)}.")
         self.index_type = index_type
         self.index = INDEX_TYPES[index_type](dim, metric=metric, **params)
-        # FlatIndex has no delete of its own, so the engine tracks its tombstones.
+        # Tombstones for the index types in _ENGINE_DELETES.
         self._flat_deleted: set[VectorId] = set()
         self._lock = threading.Lock()
 
@@ -52,7 +65,7 @@ class VectorForgeEngine:
         row = store.id_to_idx.get(vec_id)
         if row is None:
             return False
-        if self.index_type == "flat":
+        if self.index_type in _ENGINE_DELETES:
             return vec_id not in self._flat_deleted
         return not self.index._deleted[row]
 
@@ -74,7 +87,7 @@ class VectorForgeEngine:
         with self._lock:
             if vec_id not in self:
                 raise KeyError(vec_id)
-            if self.index_type == "flat":
+            if self.index_type in _ENGINE_DELETES:
                 self._flat_deleted.add(vec_id)
             else:
                 self.index.delete(vec_id)
@@ -113,9 +126,10 @@ class VectorForgeEngine:
         num_workers: int = 4,
         **params: Any,
     ) -> list[SearchResult]:
-        """Search many queries with a thread pool; results keep query order.
+        """Search many queries; results keep query order.
 
-        Speedup depends on how much time NumPy spends outside the GIL, so HNSW
+        Unfiltered flat search uses one matrix product and ignores
+        ``num_workers``. Everything else uses a thread pool, where speedup depends on how much time NumPy spends outside the GIL, so HNSW
         (mostly Python code) gains little. ``filter_fn`` must be thread-safe.
         """
         q = np.asarray(queries, dtype=np.float32)
@@ -125,6 +139,14 @@ class VectorForgeEngine:
             raise ValueError("num_workers must be at least 1.")
         with self._lock:
             checked = self._check_params(params)
+            if self.index_type == "flat" and filter_fn is None:
+                if k <= 0:
+                    return [[] for _ in range(len(q))]
+                gone = self._flat_deleted
+                found = self.index.search_batch(q, k + len(gone))
+                if not gone:
+                    return found
+                return [[hit for hit in hits if hit[0] not in gone][:k] for hits in found]
             with ThreadPoolExecutor(max_workers=num_workers) as pool:
                 return list(pool.map(lambda row: self._search(row, k, filter_fn, checked), q))
 
@@ -132,6 +154,7 @@ class VectorForgeEngine:
         with self._lock:
             names = {
                 "flat": (),
+                "sq8": (),
                 "ivf": ("nlist", "nprobe"),
                 "hnsw": ("M", "M0", "ef_construction", "ef_search"),
             }[self.index_type]
