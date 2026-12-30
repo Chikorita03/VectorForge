@@ -5,6 +5,6 @@ __pycache__/
 .pytest_cache/
 *.npz
 *.npy
-benchmarks/results/*.csv
 .DS_Store
 .env
+data/
